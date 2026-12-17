@@ -2,7 +2,6 @@ name: Build APK
 
 on:
   push:
-    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
@@ -11,29 +10,87 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Unzip project
+      - name: فك ضغط المشروع
         run: |
-          unzip -q -o AccountingGame.zip -d project
-          DIR="$(dirname "$(find project -name settings.gradle.kts | head -n1)")"
-          echo "PROJECT_DIR=$DIR" >> "$GITHUB_ENV"
+          set -e
+          ZIP=$(ls *.zip | head -1)
+          echo "الملف المضغوط: $ZIP  الحجم: $(du -h "$ZIP" | cut -f1)"
+          mkdir -p work
+          unzip -q "$ZIP" -d work
+          ROOT=$(dirname "$(find work -name settings.gradle.kts | head -1)")
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+          echo "الحجم الحقيقي بعد الاستخراج: $(du -sh "$ROOT" | cut -f1)"
 
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
-
-      - name: Accept Android SDK licenses
-        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+          java-version: 17
 
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.7'
+          gradle-version: 8.9
 
-      - name: Build debug APK
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: gradle assembleDebug --no-daemon
+      - name: البناء (يكمل رغم الأخطاء)
+        run: |
+          set +e
+          cd "$ROOT"
+          gradle assembleDebug --continue --no-daemon --console=plain 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          exit 0
 
-      - uses: actions/upload-artifact@v4
+      - name: تجهيز الـAPK
+        run: |
+          mkdir -p out
+          APK=$(find "$ROOT" -name "*.apk" -path "*debug*" | head -1)
+          if [ -n "$APK" ]; then cp "$APK" out/app.apk; fi
+
+      - name: رفع الناتج مضغوطاً
+        uses: actions/upload-artifact@v4
         with:
           name: app-debug-apk
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          path: out/app.apk
+          compression-level: 9
+          if-no-files-found: ignore
+
+      - name: رفع سجل البناء
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          compression-level: 9
+
+      - name: عرض كل الأخطاء مرة واحدة
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          log = open(os.environ["GITHUB_WORKSPACE"] + "/build.log", errors="ignore").read().splitlines()
+          errs, seen = [], set()
+          def add(x):
+              x = x.strip().replace("`", "'")
+              if x and x not in seen:
+                  seen.add(x); errs.append(x)
+          for i, l in enumerate(log):
+              if l.startswith("e: ") or re.search(r"\berror:", l) or l.startswith("Execution failed for task"):
+                  add(l)
+              if l.startswith("* What went wrong"):
+                  for n in log[i+1:i+4]:
+                      add(n)
+          out = open(os.environ["GITHUB_STEP_SUMMARY"], "a")
+          apk = os.path.exists("out/app.apk")
+          if errs:
+              print("\n===== عدد الأخطاء: %d =====" % len(errs))
+              out.write("## ❌ أخطاء البناء (%d)\n" % len(errs))
+              for n, e in enumerate(errs, 1):
+                  print("%d. %s" % (n, e))
+                  print("::error::%s" % e)
+                  out.write("%d. `%s`\n" % (n, e))
+          elif not apk:
+              msg = "لم يُنتج APK ولم تُلتقط أخطاء محددة، راجع ملف build-log."
+              print(msg); out.write("## ❌ " + msg + "\n")
+          else:
+              size = os.path.getsize("out/app.apk") / 1024 / 1024
+              msg = "تم البناء بنجاح. الحجم الحقيقي للـAPK: %.2f MB" % size
+              print(msg); out.write("## ✅ " + msg + "\n")
+          sys.exit(1 if errs or not apk else 0)
+          PY
